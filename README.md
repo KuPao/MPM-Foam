@@ -1,18 +1,22 @@
 # A Taichi implementation of [Continuum Foam: A Material Point Method for Shear-Dependent Flows](http://www.cg.it.aoyama.ac.jp/yonghao/tog15/absttog15.html)
 ![Shaving cream dropped on the floor](results/shaving_cream/shaving_cream.gif)
 
-A cube of shaving cream dropped on a sticky floor, simulated with `quality = 2` and shown in about 10x slow motion. The GIF was rendered separately from the simulated particle positions; `foam.py` itself draws the particles as points.
+A cube of shaving cream dropped on a sticky floor, simulated with `quality = 2` and shown in about 10x slow motion. `foam.py` itself draws the particles as points; the GIF was made with `render_gif.py`.
 
 ## Usage
 
 Tested with Python 3.10, Taichi 1.7.4 and NumPy 2.2.6 on an NVIDIA GPU (CUDA).
 
 ```
-pip install taichi numpy
+pip install taichi numpy pillow
 python src/foam.py
 ```
 
-Each frame is saved as a PNG in the current directory.
+Each frame is saved as a PNG in the current directory. To render a GIF like the one above instead (set `quality = 2` in `foam.py` for the same resolution):
+
+```
+python src/render_gif.py foam.gif
+```
 
 ## Settings
 
