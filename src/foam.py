@@ -6,13 +6,15 @@ write_particle_log = False  # dump every particle to {frame}.txt (slow)
 ti.init(arch=ti.gpu)
 dim = 3
 quality = 1  # Use a larger value for higher-res simulations
-n_side = 12 * quality  # particles along each edge of the cube
-n_particles, n_grid = n_side ** dim, 84 * quality
+n_side = 20 * quality  # particles along each edge of the cube
+n_particles, n_grid = n_side ** dim, 84 * quality  # initial particle count
+max_particles = 2 * n_particles  # resampling adds particles up to this limit
 dx, inv_dx = 1 / n_grid, float(n_grid)
 dt = 1e-4 / quality
 frame_dt = 2e-3
 n_frames = 400
-particle_spacing = 0.01 / quality
+cube_corner = (0.5, 0.6, 0.5)  # lowest corner of the cube at the start
+particle_spacing = dx / 2  # 8 particles per cell, which resampling relies on
 
 """foam var"""
 # Table I of the paper, converted to SI units (kappa and mu are listed in kPa
@@ -42,23 +44,61 @@ gravity = -10.0
 flip_ratio = 0.95
 enable_tearing = True
 sticky_walls = True  # foam adheres to the walls; False lets it slide freely
+enable_subgrid_removal = True  # drop torn particles too thin to be resolved
+enable_resampling = True  # fill numerical voids, merge crowded particles
+resample_interval = 50  # substeps
 """foam var"""
+
+# Solid obstacles, thicker than about 2 dx. Each one is a dict with
+#   shape: 'sphere' (with radius) or 'box' (with half_size, a 3-tuple)
+#   center, and optionally velocity
+#   sticky: True (default) to adhere, False to slide with a friction coefficient
+# e.g. dict(shape='sphere', center=(0.56, 0.2, 0.56), radius=0.05)
+#      dict(shape='box', center=(0.56, 0.1, 0.56), half_size=(0.2, 0.03, 0.03),
+#           velocity=(0.1, 0, 0), sticky=False, friction=0.3)
+obstacles = []
+obstacles = [dict(dict(velocity=(0, 0, 0), sticky=True, friction=0.0), **o)
+             for o in obstacles]
+
+"""resampling var, section 6 of the paper"""
+r_p = dx / 2  # radius of a particle, and the cell size of the distance grid
+alpha_r = (3**0.5 / 2 + 0.01) * r_p  # no insertion this close to a particle
+insert_depth = 2.2 * r_p  # only insert this deep below the surface
+merge_distance = 0.03 * r_p
+dart_levels = 4  # dart cells shrink from dx to dx / 2**(dart_levels - 1)
+max_dart_cells = 2**19 * quality**2
+subgrid_epsilon = 1e-5
+"""resampling var"""
 
 # Nodes with index <= wall_lo or >= wall_hi are inside the domain walls
 wall_lo, wall_hi = 2, n_grid - 3
 
 """particle attribute"""
-x = ti.Vector.field(dim, dtype=ti.f32, shape=n_particles)  # position
-v = ti.Vector.field(dim, dtype=ti.f32, shape=n_particles)  # velocity
+x = ti.Vector.field(dim, dtype=ti.f32, shape=max_particles)  # position
+v = ti.Vector.field(dim, dtype=ti.f32, shape=max_particles)  # velocity
 # total deformation gradient (elastic and plastic)
-F = ti.Matrix.field(dim, dim, dtype=ti.f32, shape=n_particles)
+F = ti.Matrix.field(dim, dim, dtype=ti.f32, shape=max_particles)
 # volume preserving elastic left Cauchy-Green tensor, det(b) = 1. Between
 # Update_Limit_Deformation_Gradient and Plastic_Flow it holds the prediction.
-b_e = ti.Matrix.field(dim, dim, dtype=ti.f32, shape=n_particles)
-p_m = ti.field(dtype=ti.f32, shape=n_particles)
-rho = ti.field(dtype=ti.f32, shape=n_particles)  # initial density
-vol = ti.field(dtype=ti.f32, shape=n_particles)  # initial volume
-weak = ti.field(dtype=ti.i32, shape=n_particles)
+b_e = ti.Matrix.field(dim, dim, dtype=ti.f32, shape=max_particles)
+p_m = ti.field(dtype=ti.f32, shape=max_particles)
+rho = ti.field(dtype=ti.f32, shape=max_particles)  # initial density
+vol = ti.field(dtype=ti.f32, shape=max_particles)  # initial volume
+weak = ti.field(dtype=ti.i32, shape=max_particles)
+step_count = ti.field(dtype=ti.i32, shape=())
+n_alive = ti.field(dtype=ti.i32, shape=())  # particles in use: 0 .. n_alive-1
+removed = ti.field(dtype=ti.i32, shape=max_particles)
+particle_fields = (x, v, F, b_e, p_m, rho, vol, weak)
+# copies used to close the gaps left by removed particles
+spare_fields = (
+    ti.Vector.field(dim, dtype=ti.f32, shape=max_particles),
+    ti.Vector.field(dim, dtype=ti.f32, shape=max_particles),
+    ti.Matrix.field(dim, dim, dtype=ti.f32, shape=max_particles),
+    ti.Matrix.field(dim, dim, dtype=ti.f32, shape=max_particles),
+    ti.field(dtype=ti.f32, shape=max_particles),
+    ti.field(dtype=ti.f32, shape=max_particles),
+    ti.field(dtype=ti.f32, shape=max_particles),
+    ti.field(dtype=ti.i32, shape=max_particles))
 """particle attribute"""
 
 """grid attribute"""
@@ -68,9 +108,29 @@ grid_f = ti.Vector.field(dim, dtype=ti.f32, shape=(n_grid, n_grid, n_grid))
 grid_m = ti.field(dtype=ti.f32, shape=(n_grid, n_grid, n_grid))
 """grid attribute"""
 
+"""neighbor search: particles sorted by background grid cell"""
+cell_count = ti.field(dtype=ti.i32, shape=(n_grid, n_grid, n_grid))
+cell_head = ti.field(dtype=ti.i32, shape=(n_grid, n_grid, n_grid))
+cell_fill = ti.field(dtype=ti.i32, shape=(n_grid, n_grid, n_grid))
+column_head = ti.field(dtype=ti.i32, shape=(n_grid, n_grid))
+cell_particles = ti.field(dtype=ti.i32, shape=max_particles)
+nearest = ti.field(dtype=ti.i32, shape=max_particles)
+"""neighbor search"""
+
+"""signed distance grid and dart throwing"""
+n_sdf = 2 * n_grid + 1
+sphere_d = ti.field(dtype=ti.f32, shape=(n_sdf, n_sdf, n_sdf))
+sdf = ti.field(dtype=ti.f32, shape=(n_sdf, n_sdf, n_sdf))
+dart_cells = ti.Vector.field(dim, dtype=ti.f32, shape=max_dart_cells)
+next_dart_cells = ti.Vector.field(dim, dtype=ti.f32, shape=max_dart_cells)
+"""signed distance grid and dart throwing"""
+
+obstacle_center = ti.Vector.field(dim, dtype=ti.f32,
+                                  shape=max(len(obstacles), 1))
+
 """ particle palette """
 ti_palette = ti.field(dtype=ti.i64, shape=256)
-ti_palette_index = ti.field(dtype=ti.i64, shape=n_particles)
+ti_palette_index = ti.field(dtype=ti.i64, shape=max_particles)
 """ particle palette """
 
 
@@ -185,7 +245,7 @@ def P2G():
         grid_v[I] = ti.Vector.zero(ti.f32, dim)
         grid_m[I] = 0
 
-    for p in x:
+    for p in range(n_alive[None]):
         base, w, dw = stencil(x[p])
         for i, j, k in ti.ndrange(4, 4, 4):
             index = base + ti.Vector([i, j, k])
@@ -200,7 +260,7 @@ def P2G():
 
 @ti.kernel
 def Compute_Particle_Volumes_and_Densities():
-    for p in x:
+    for p in range(n_alive[None]):
         base, w, dw = stencil(x[p])
         mass = 0.0
         for i, j, k in ti.ndrange(4, 4, 4):
@@ -210,9 +270,12 @@ def Compute_Particle_Volumes_and_Densities():
 
 
 @ti.kernel
-def Detect_Tearing_Part():
-    for p in x:
+def Detect_Tearing_Part() -> ti.i32:
+    n_weak = 0
+    for p in range(n_alive[None]):
         weak[p] = int(dev(plastic_cauchy_green(p)).norm() > tear_stress)
+        n_weak += weak[p]
+    return n_weak
 
 
 @ti.kernel
@@ -220,7 +283,7 @@ def Grid_Force():
     for I in ti.grouped(grid_f):
         grid_f[I] = ti.Vector.zero(ti.f32, dim)
 
-    for p in x:
+    for p in range(n_alive[None]):
         J = F[p].determinant()
         stress = (1 / J) * (kappa / 2 * (J**2 - 1) *
                             ti.Matrix.identity(ti.f32, 3) + mu * dev(b_e[p]))
@@ -250,6 +313,66 @@ def collide(vel, d, in_lo, in_hi):
     return result
 
 
+@ti.func
+def obstacle_sdf(o: ti.template(), center, pos):
+    """ Signed distance to an obstacle, and its outward normal """
+    d = pos - center
+    dist = 0.0
+    normal = ti.Vector([0.0, 1.0, 0.0])
+    if ti.static(obstacles[o]['shape'] == 'sphere'):
+        length = d.norm()
+        dist = length - obstacles[o]['radius']
+        if length > 0:
+            normal = d / length
+    else:
+        q = ti.abs(d) - ti.Vector(obstacles[o]['half_size'])
+        outside = ti.max(q, 0.0)
+        dist = outside.norm() + ti.min(q.max(), 0.0)
+        if q.max() > 0:
+            normal = outside.normalized() * ti.math.sign(d)
+        else:  # leave through the closest face
+            axis = 0
+            for i in ti.static(range(1, dim)):
+                if q[i] > q[axis]:
+                    axis = i
+            for i in ti.static(range(dim)):
+                normal[i] = 0.0
+                if i == axis:
+                    normal[i] = 1.0 if d[i] >= 0 else -1.0
+    return dist, normal
+
+
+@ti.func
+def collide_obstacles(vel, pos):
+    result = vel
+    for o in ti.static(range(len(obstacles))):
+        dist, normal = obstacle_sdf(o, obstacle_center[o], pos)
+        if dist <= 0:
+            v_obstacle = ti.Vector(
+                [float(c) for c in obstacles[o]['velocity']])
+            if ti.static(obstacles[o]['sticky']):
+                result = v_obstacle
+            else:
+                v_rel = result - v_obstacle
+                v_n = v_rel.dot(normal)
+                if v_n < 0:  # approaching: Coulomb friction
+                    friction = obstacles[o]['friction']
+                    v_t = v_rel - v_n * normal
+                    speed = v_t.norm()
+                    v_rel = ti.Vector.zero(ti.f32, dim)
+                    if speed > -friction * v_n:
+                        v_rel = v_t * (1 + friction * v_n / speed)
+                    result = v_rel + v_obstacle
+    return result
+
+
+@ti.kernel
+def Move_Obstacles():
+    for o in ti.static(range(len(obstacles))):
+        obstacle_center[o] += dt * ti.Vector(
+            [float(c) for c in obstacles[o]['velocity']])
+
+
 @ti.kernel
 def Update_Grid_V():
     for I in ti.grouped(grid_m):
@@ -257,6 +380,7 @@ def Update_Grid_V():
         if grid_m[I] > 0:
             new_v = grid_v[I] + dt * grid_f[I] / grid_m[I]
             new_v[1] += dt * gravity
+            new_v = collide_obstacles(new_v, I * dx)
             for d in ti.static(range(dim)):  # Boundary conditions
                 new_v = collide(new_v, d, I[d] <= wall_lo, I[d] >= wall_hi)
             new_grid_v[I] = new_v
@@ -264,7 +388,7 @@ def Update_Grid_V():
 
 @ti.kernel
 def Update_Limit_Deformation_Gradient():
-    for p in x:
+    for p in range(n_alive[None]):
         base, w, dw = stencil(x[p])
         v_g = ti.Matrix.zero(ti.f32, 3, 3)
         for i, j, k in ti.ndrange(4, 4, 4):
@@ -294,7 +418,7 @@ def Update_Limit_Deformation_Gradient():
 
 @ti.kernel
 def Update_Particle_V():
-    for p in x:
+    for p in range(n_alive[None]):
         base, w, dw = stencil(x[p])
         v_PIC = ti.Vector.zero(ti.f32, dim)
         v_FLIP = v[p]
@@ -328,7 +452,7 @@ def return_mapping(norm_s_pre, y_s, mu_prime):
 
 @ti.kernel
 def Plastic_Flow():
-    for p in x:
+    for p in range(n_alive[None]):
         tr = b_e[p].trace()
         s_pre = mu * dev(b_e[p])
         norm_s_pre = s_pre.norm()
@@ -342,7 +466,7 @@ def Plastic_Flow():
 
 @ti.kernel
 def Plastic_Recovery():
-    for p in x:
+    for p in range(n_alive[None]):
         eigvals, eigvecs = eig3x3(plastic_cauchy_green(p))
         R = diag_matrix(eigvals**((ti.exp(-dt / eta_p) - 1) / 2))
         F[p] = F[p] @ eigvecs @ R @ eigvecs.transpose()
@@ -350,7 +474,8 @@ def Plastic_Recovery():
 
 @ti.kernel
 def Particle_Collision():
-    for p in x:
+    for p in range(n_alive[None]):
+        v[p] = collide_obstacles(v[p], x[p])
         for d in ti.static(range(dim)):
             v[p] = collide(v[p], d, x[p][d] <= wall_lo * dx,
                            x[p][d] >= wall_hi * dx)
@@ -358,27 +483,427 @@ def Particle_Collision():
 
 @ti.kernel
 def Particle_Position():
-    for p in x:
+    for p in range(n_alive[None]):
         x[p] = x[p] + dt*v[p]
 
 
+@ti.kernel
+def Build_Cell_List(n: ti.i32):
+    """ Sort particles 0 .. n-1 by the background grid cell they are in """
+    for I in ti.grouped(cell_count):
+        cell_count[I] = 0
+    for p in range(n):
+        cell_count[cell_of(x[p])] += 1
+    for i, j in column_head:
+        total = 0
+        for k in range(n_grid):
+            total += cell_count[i, j, k]
+        column_head[i, j] = total
+    start = 0
+    ti.loop_config(serialize=True)
+    for c in range(n_grid * n_grid):
+        i, j = c // n_grid, c % n_grid
+        size = column_head[i, j]
+        column_head[i, j] = start
+        start += size
+    for i, j in column_head:
+        head = column_head[i, j]
+        for k in range(n_grid):
+            cell_head[i, j, k] = head
+            cell_fill[i, j, k] = head
+            head += cell_count[i, j, k]
+    for p in range(n):
+        slot = ti.atomic_add(cell_fill[cell_of(x[p])], 1)
+        cell_particles[slot] = p
+
+
+@ti.func
+def cell_of(pos):
+    return ti.math.clamp(ti.floor(pos * inv_dx).cast(int), 0, n_grid - 1)
+
+
+@ti.func
+def in_grid(c):
+    return c.min() >= 0 and c.max() < n_grid
+
+
+@ti.func
+def close_particles(pos, radius, first, last):
+    """ Number of particles first .. last-1 closer than radius (<= dx) """
+    found = 0
+    cell = cell_of(pos)
+    for off in ti.grouped(ti.ndrange((-1, 2), (-1, 2), (-1, 2))):
+        c = cell + off
+        if in_grid(c):
+            for s in range(cell_head[c], cell_head[c] + cell_count[c]):
+                q = cell_particles[s]
+                if first <= q < last and (x[q] - pos).norm() < radius:
+                    found += 1
+    return found
+
+
+@ti.kernel
+def Copy_Alive() -> ti.i32:
+    n = 0
+    for p in range(n_alive[None]):
+        if removed[p] == 0:
+            slot = ti.atomic_add(n, 1)
+            for src, dst in ti.static(zip(particle_fields, spare_fields)):
+                dst[slot] = src[p]
+    return n
+
+
+@ti.kernel
+def Copy_Back(n: ti.i32):
+    for p in range(n):
+        for dst, src in ti.static(zip(particle_fields, spare_fields)):
+            dst[p] = src[p]
+    n_alive[None] = n
+
+
+@ti.kernel
+def Mark_Subgrid_Geometry() -> ti.i32:
+    """ Torn particles whose neighbors form a sheet, a thread or nothing """
+    n_removed = 0
+    for p in range(n_alive[None]):
+        removed[p] = 0
+        if weak[p] == 1:
+            cell = cell_of(x[p])
+            # Relative to x[p] and in units of dx
+            mean = ti.Vector.zero(ti.f32, dim)
+            cov = ti.Matrix.zero(ti.f32, dim, dim)
+            for sweep in range(2):
+                w_sum = 0.0
+                acc = ti.Vector.zero(ti.f32, dim)
+                for off in ti.grouped(ti.ndrange((-2, 3), (-2, 3), (-2, 3))):
+                    c = cell + off
+                    if in_grid(c):
+                        for s in range(cell_head[c],
+                                       cell_head[c] + cell_count[c]):
+                            q = cell_particles[s]
+                            d = (x[q] - x[p]) * inv_dx
+                            w = N(d[0]) * N(d[1]) * N(d[2]) * p_m[q] / p_m[p]
+                            if sweep == 0:
+                                w_sum += w
+                                acc += w * d
+                            else:
+                                w_sum += w**2
+                                cov += w**2 * (d - mean).outer_product(d - mean)
+                if sweep == 0:
+                    mean = acc / w_sum
+                else:
+                    cov /= w_sum
+            eigvals, eigvecs = eig3x3(cov)
+            if eigvals.max() < subgrid_epsilon or \
+                    eigvals.min() < subgrid_epsilon * eigvals.max():
+                removed[p] = 1
+                n_removed += 1
+    return n_removed
+
+
+def Remove_Subgrid_Geometry():
+    Build_Cell_List(n_alive[None])
+    if Mark_Subgrid_Geometry() > 0:
+        Copy_Back(Copy_Alive())
+
+
+@ti.func
+def in_sdf_grid(i):
+    return i.min() >= 0 and i.max() < n_sdf
+
+
+@ti.kernel
+def Compute_Signed_Distance():
+    """ Distance to the surface of the union of spheres of radius r_p """
+    for I in ti.grouped(sdf):
+        sphere_d[I] = r_p  # any positive value: outside
+        sdf[I] = 4 * r_p
+    for p in range(n_alive[None]):
+        base = ti.floor(x[p] / r_p).cast(int)
+        for off in ti.grouped(ti.ndrange((-1, 3), (-1, 3), (-1, 3))):
+            i = base + off
+            if in_sdf_grid(i):
+                ti.atomic_min(sphere_d[i], (i * r_p - x[p]).norm() - r_p)
+
+    # Spread the distance to the zero crossings on the grid edges
+    for I in ti.grouped(sphere_d):
+        for d in ti.static(range(dim)):
+            J = I + ti.Vector.unit(dim, d, ti.i32)
+            if J[d] < n_sdf:
+                a, b = sphere_d[I], sphere_d[J]
+                if (a < 0) != (b < 0):
+                    crossing = I.cast(float)
+                    crossing[d] += a / (a - b)
+                    base = ti.floor(crossing).cast(int)
+                    for off in ti.grouped(
+                            ti.ndrange((-3, 5), (-3, 5), (-3, 5))):
+                        i = base + off
+                        if in_sdf_grid(i):
+                            ti.atomic_min(sdf[i], (i - crossing).norm() * r_p)
+    for I in ti.grouped(sdf):
+        if sphere_d[I] < 0:
+            sdf[I] = -sdf[I]
+
+
+@ti.func
+def sample_sdf(pos):
+    g = pos / r_p
+    base = ti.math.clamp(ti.floor(g).cast(int), 0, n_sdf - 2)
+    f = g - base
+    result = 0.0
+    for off in ti.grouped(ti.ndrange(2, 2, 2)):
+        w = 1.0
+        for d in ti.static(range(dim)):
+            w *= f[d] if off[d] == 1 else 1 - f[d]
+        result += w * sdf[base + off]
+    return result
+
+
+@ti.func
+def may_hold_darts(center, size):
+    """ Whether part of a cubic cell is deep enough below the surface """
+    return sample_sdf(center) - size * ti.sqrt(3.0) / 2 < -insert_depth
+
+
+@ti.kernel
+def First_Dart_Cells() -> ti.i32:
+    n = 0
+    for I in ti.grouped(cell_count):
+        center = (I + 0.5) * dx
+        if may_hold_darts(center, dx):
+            slot = ti.atomic_add(n, 1)
+            if slot < max_dart_cells:
+                dart_cells[slot] = center
+    return ti.min(n, max_dart_cells)
+
+
+@ti.kernel
+def Throw_Darts(n_cells: ti.i32, size: ti.f32, n_old: ti.i32,
+                n: ti.i32) -> ti.i32:
+    """ One random sample per cell, stored behind the n particles so far """
+    n_darts = 0
+    for c in range(n_cells):
+        pos = dart_cells[c] + size * ti.Vector(
+            [ti.random() - 0.5, ti.random() - 0.5, ti.random() - 0.5])
+        # Mass and volume come from existing particles within r_p, so there
+        # has to be at least one
+        if sample_sdf(pos) < -insert_depth and \
+                close_particles(pos, alpha_r, 0, n) == 0 and \
+                close_particles(pos, r_p, 0, n_old) > 0:
+            slot = n + ti.atomic_add(n_darts, 1)
+            if slot < max_particles:
+                x[slot] = pos
+    return ti.min(n_darts, max_particles - n)
+
+
+@ti.kernel
+def Accept_Darts(n: ti.i32, n_darts: ti.i32) -> ti.i32:
+    """ Drop darts that are too close to an earlier one """
+    for p in range(n, n + n_darts):
+        removed[p] = int(close_particles(x[p], alpha_r, n, p) > 0)
+    accepted = 0
+    ti.loop_config(serialize=True)
+    for p in range(n, n + n_darts):
+        if removed[p] == 0:
+            x[n + accepted] = x[p]
+            accepted += 1
+    return accepted
+
+
+@ti.kernel
+def Refine_Dart_Cells(n_cells: ti.i32, size: ti.f32, n: ti.i32) -> ti.i32:
+    """ Split the cells that are not inside a single particle's sphere """
+    n_next = 0
+    half_diagonal = size / 2 * ti.sqrt(3.0) / 2
+    for c in range(n_cells):
+        for off in ti.grouped(ti.ndrange(2, 2, 2)):
+            center = dart_cells[c] + (off - 0.5) * size / 2
+            if may_hold_darts(center, size / 2) and \
+                    close_particles(center, alpha_r - half_diagonal, 0, n) == 0:
+                slot = ti.atomic_add(n_next, 1)
+                if slot < max_dart_cells:
+                    next_dart_cells[slot] = center
+    n_next = ti.min(n_next, max_dart_cells)
+    for c in range(n_next):
+        dart_cells[c] = next_dart_cells[c]
+    return n_next
+
+
+@ti.func
+def with_determinant(A, det):
+    return (det / A.determinant())**(1 / 3) * A
+
+
+@ti.kernel
+def New_Field_Values(n_old: ti.i32, n: ti.i32):
+    """
+    Interpolate v, F and b_e through the background grid. The few nodes needed
+    are evaluated on the fly instead of rasterizing all particles.
+    """
+    for p in range(n_old, n):
+        new_v = ti.Vector.zero(ti.f32, dim)
+        new_F = ti.Matrix.zero(ti.f32, dim, dim)
+        new_b = ti.Matrix.zero(ti.f32, dim, dim)
+        new_J = 0.0
+        closest = -1
+        closest_d = 1e10
+        base, w, dw = stencil(x[p])
+        for i, j, k in ti.ndrange(4, 4, 4):
+            node = base + ti.Vector([i, j, k])
+            node_w = 0.0
+            node_v = ti.Vector.zero(ti.f32, dim)
+            node_F = ti.Matrix.zero(ti.f32, dim, dim)
+            node_b = ti.Matrix.zero(ti.f32, dim, dim)
+            node_J = 0.0
+            for off in ti.grouped(ti.ndrange((-2, 2), (-2, 2), (-2, 2))):
+                c = node + off
+                if in_grid(c):
+                    for s in range(cell_head[c], cell_head[c] + cell_count[c]):
+                        q = cell_particles[s]
+                        if q < n_old:
+                            d = x[q] * inv_dx - node
+                            m = N(d[0]) * N(d[1]) * N(d[2]) * p_m[q]
+                            node_w += m
+                            node_v += m * v[q]
+                            node_F += m * F[q]
+                            node_b += m * b_e[q]
+                            node_J += m * F[q].determinant()
+                            dist = (x[q] - x[p]).norm()
+                            if dist < closest_d:
+                                closest_d = dist
+                                closest = q
+            if node_w > 0:
+                weight = wip(w, i, j, k) / node_w
+                new_v += weight * node_v
+                new_F += weight * node_F
+                new_b += weight * node_b
+                new_J += weight * node_J
+        # Averaging very different deformations can turn F inside out
+        if new_F.determinant() < 0.01 * new_J:
+            new_F = F[closest]
+        v[p] = new_v
+        F[p] = with_determinant(new_F, new_J)
+        b_e[p] = with_determinant(new_b, 1.0)
+        weak[p] = 0  # detected again in the next step
+
+
+@ti.kernel
+def New_Conserved_Values(n_old: ti.i32, n: ti.i32):
+    """ Take mass and volume for the new particles from their neighbors """
+    ti.loop_config(serialize=True)  # new particles can share neighbors
+    for p in range(n_old, n):
+        count = close_particles(x[p], r_p, 0, n_old)
+        mass = 0.0
+        volume = 0.0
+        cell = cell_of(x[p])
+        for off in ti.grouped(ti.ndrange((-1, 2), (-1, 2), (-1, 2))):
+            c = cell + off
+            if in_grid(c):
+                for s in range(cell_head[c], cell_head[c] + cell_count[c]):
+                    q = cell_particles[s]
+                    if q < n_old and (x[q] - x[p]).norm() < r_p:
+                        mass += p_m[q]
+                        volume += vol[q]
+                        p_m[q] *= count / (count + 1)
+                        vol[q] *= count / (count + 1)
+        p_m[p] = mass / (count + 1)
+        vol[p] = volume / (count + 1)
+        rho[p] = p_m[p] / vol[p]
+
+
+@ti.kernel
+def Merge_Particles() -> ti.i32:
+    """ Merge pairs that are each other's nearest neighbor and too close """
+    for p in range(n_alive[None]):
+        removed[p] = 0
+        nearest[p] = -1
+        closest_d = merge_distance
+        cell = cell_of(x[p])
+        for off in ti.grouped(ti.ndrange((-1, 2), (-1, 2), (-1, 2))):
+            c = cell + off
+            if in_grid(c):
+                for s in range(cell_head[c], cell_head[c] + cell_count[c]):
+                    q = cell_particles[s]
+                    dist = (x[q] - x[p]).norm()
+                    if q != p and dist < closest_d:
+                        closest_d = dist
+                        nearest[p] = q
+
+    n_merged = 0
+    for p in range(n_alive[None]):
+        q = nearest[p]
+        if q > p and nearest[q] == p:
+            m = p_m[p] + p_m[q]
+            a, b = p_m[p] / m, p_m[q] / m
+            J = a * F[p].determinant() + b * F[q].determinant()
+            new_F = a * F[p] + b * F[q]
+            if new_F.determinant() < 0.01 * J:
+                new_F = F[p]
+            x[p] = a * x[p] + b * x[q]
+            v[p] = a * v[p] + b * v[q]
+            F[p] = with_determinant(new_F, J)
+            b_e[p] = with_determinant(a * b_e[p] + b * b_e[q], 1.0)
+            p_m[p] = m
+            vol[p] += vol[q]
+            rho[p] = m / vol[p]
+            removed[q] = 1
+            n_merged += 1
+    return n_merged
+
+
+def Avoid_a_Void():
+    """
+    Particle resampling, section 6 of the paper. The octree starts at cells of
+    size dx, and all darts of a level are thrown in parallel.
+    """
+    n_old = n = n_alive[None]
+    Build_Cell_List(n)
+    Compute_Signed_Distance()
+    n_cells = First_Dart_Cells()
+    size = dx
+    for level in range(dart_levels):
+        n_darts = Throw_Darts(n_cells, size, n_old, n)
+        if n_darts > 0:
+            Build_Cell_List(n + n_darts)
+            n += Accept_Darts(n, n_darts)
+            Build_Cell_List(n)
+        if level < dart_levels - 1:
+            n_cells = Refine_Dart_Cells(n_cells, size, n)
+            size /= 2
+    if n > n_old:
+        New_Field_Values(n_old, n)
+        New_Conserved_Values(n_old, n)
+        n_alive[None] = n
+
+    if Merge_Particles() > 0:
+        Copy_Back(Copy_Alive())
+
+
 def substep():
+    n_weak = 0
     P2G()
     if enable_tearing:
-        Detect_Tearing_Part()
+        n_weak = Detect_Tearing_Part()
     Grid_Force()
     Update_Grid_V()
     Update_Limit_Deformation_Gradient()
     Update_Particle_V()
     Plastic_Flow()
     Plastic_Recovery()
+    if enable_subgrid_removal and n_weak > 0:
+        Remove_Subgrid_Geometry()
     Particle_Collision()
     Particle_Position()
+    if obstacles:
+        Move_Obstacles()
+    step_count[None] += 1
+    if enable_resampling and step_count[None] % resample_interval == 0:
+        Avoid_a_Void()
 
 
 def particle_log(path, np_x, v, F, color):
     with open(path, 'w') as f:
-        for p in range(n_particles):
+        for p in range(len(np_x)):
             f.write('particle '+str(p)+'\n')
             f.write('x:\n')
             f.write(str(np_x[p][0])+" "+str(np_x[p][1])+" "+str(np_x[p][2])+"\n")
@@ -396,7 +921,12 @@ def particle_log(path, np_x, v, F, color):
 
 @ti.kernel
 def initialize():
-    base = ti.Vector([0.5, 0.6, 0.5])
+    n_alive[None] = n_particles
+    step_count[None] = 0
+    for o in ti.static(range(len(obstacles))):
+        obstacle_center[o] = ti.Vector(
+            [float(c) for c in obstacles[o]['center']])
+    base = ti.Vector(cube_corner)
     for i, j, k in ti.ndrange(n_side, n_side, n_side):
         index = i * n_side * n_side + j * n_side + k
         x[index] = base + particle_spacing * ti.Vector([i, j, k])
@@ -415,7 +945,7 @@ def initialize():
 
 @ti.kernel
 def compute_palette_indices():
-    for p in x:
+    for p in range(n_alive[None]):
         depth = x[p][2]  # 取 Z 值
         depth_min = 0.0  # 可以预先计算
         depth_max = 1.0  # 可以预先计算
@@ -430,13 +960,17 @@ def setup():
     Compute_Particle_Volumes_and_Densities()
 
 
+def positions():
+    return x.to_numpy()[:n_alive[None]]
+
+
 def main():
     setup()
     gui = ti.GUI("MPM-Foam", res=int(1024 * 0.8), background_color=0x000000)
 
     for frame in range(n_frames):
-        np_x = x.to_numpy()
-        if not np.isfinite(np_x).all() or not np.isfinite(F.to_numpy()).all():
+        np_x = positions()
+        if not np.isfinite(np_x).all() or not np.isfinite(F.to_numpy()[:len(np_x)]).all():
             raise RuntimeError(f"simulation diverged before frame {frame}")
 
         angle_x = 0.5
@@ -457,7 +991,7 @@ def main():
         radii = size_min + depth_normalized * (size_max - size_min)
 
         compute_palette_indices()
-        colors = ti_palette_index.to_numpy()
+        colors = ti_palette_index.to_numpy()[:len(np_x)]
         # Draw Particles
         screen_pos = np.stack([screen_x, screen_y], axis=-1)
         gui.circles(screen_pos, radius=radii, color=colors)
