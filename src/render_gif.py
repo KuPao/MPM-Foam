@@ -1,25 +1,33 @@
 """
-Run the simulation in foam.py and render the particles as shaded balls:
+Run a scene from foam.py and render the particles as shaded balls:
 
-    python src/render_gif.py foam.gif
+    python src/render_gif.py --scene pins pins.gif
 
-Material, resolution and so on are taken from the settings in foam.py.
+Without --scene, foam.py decides. A scene's view can contain center (x and z
+of the point on the floor to look at), width (of the visible region), azimuth
+and elevation of the camera in degrees, and start, end and step, the default
+range of frames.
 """
 import argparse
+import os
+import sys
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-import foam
+if '--scene' in sys.argv[:-1]:  # foam.py reads this when it is imported
+    os.environ['FOAM_SCENE'] = sys.argv[sys.argv.index('--scene') + 1]
+import foam  # noqa: E402
 
 WIDTH, HEIGHT = 640, 480
 SUPERSAMPLE = 2  # draw larger, then shrink to smooth the edges
-VIEW_WIDTH = 0.62  # width of the visible region, in simulation units
-AZIMUTH, ELEVATION = np.radians(30), np.radians(22)
+VIEW = dict(dict(center=(0.555, 0.555), width=0.62, azimuth=30, elevation=22,
+                 start=0, end=280, step=2), **foam.scene.get('view', {}))
+AZIMUTH, ELEVATION = np.radians(VIEW['azimuth']), np.radians(VIEW['elevation'])
 FLOOR = foam.wall_lo * foam.dx
-CENTER = np.array([0.555, FLOOR, 0.555])  # below the middle of the cube
+CENTER = np.array([VIEW['center'][0], FLOOR, VIEW['center'][1]])
 RADIUS = 0.85 * foam.particle_spacing  # of a ball, in simulation units
-SCALE = WIDTH * SUPERSAMPLE / VIEW_WIDTH  # pixels per simulation unit
+SCALE = WIDTH * SUPERSAMPLE / VIEW['width']  # pixels per simulation unit
 
 BACKGROUND = (38, 44, 56)
 GRID_LINE = (66, 74, 90)
@@ -128,14 +136,16 @@ def save_gif(path, images, frame_ms):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.strip().split('\n')[0])
+    parser = argparse.ArgumentParser(description=__doc__.strip().split('\n')[0],
+                                     allow_abbrev=False)
     parser.add_argument('output', nargs='?', default='foam.gif')
-    parser.add_argument('--start', type=int, default=120,
-                        help='first simulated frame to show (default: 120)')
-    parser.add_argument('--end', type=int, default=280,
-                        help='last simulated frame to show (default: 280)')
-    parser.add_argument('--step', type=int, default=2,
-                        help='show every n-th simulated frame (default: 2)')
+    parser.add_argument('--scene', choices=foam.scenes)
+    parser.add_argument('--start', type=int, default=VIEW['start'],
+                        help='first simulated frame to show')
+    parser.add_argument('--end', type=int, default=VIEW['end'],
+                        help='last simulated frame to show')
+    parser.add_argument('--step', type=int, default=VIEW['step'],
+                        help='show every n-th simulated frame')
     args = parser.parse_args()
     if not 0 <= args.start <= args.end or args.step < 1:
         parser.error('need 0 <= start <= end and step >= 1')

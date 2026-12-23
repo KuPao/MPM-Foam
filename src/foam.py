@@ -1,3 +1,4 @@
+import os
 import taichi as ti
 import numpy as np
 write_to_disk = True
@@ -6,14 +7,11 @@ write_particle_log = False  # dump every particle to {frame}.txt (slow)
 ti.init(arch=ti.gpu)
 dim = 3
 quality = 1  # Use a larger value for higher-res simulations
-n_side = 20 * quality  # particles along each edge of the cube
-n_particles, n_grid = n_side ** dim, 84 * quality  # initial particle count
-max_particles = 2 * n_particles  # resampling adds particles up to this limit
+n_grid = 84 * quality
 dx, inv_dx = 1 / n_grid, float(n_grid)
 dt = 1e-4 / quality
 frame_dt = 2e-3
 n_frames = 400
-cube_corner = (0.5, 0.6, 0.5)  # lowest corner of the cube at the start
 particle_spacing = dx / 2  # 8 particles per cell, which resampling relies on
 
 """foam var"""
@@ -30,8 +28,120 @@ materials = {
     'oobleck': dict(density=1000.0, kappa=109.0e3, mu=11.2e3,
                     yield_stress=0.1, eta=10.0, h=2.8,
                     tear_stress=1.0, eta_p=0.3),
+    'viscoplastic': dict(density=1000.0, kappa=109.0e3, mu=11.2e3,
+                         yield_stress=0.1, eta=10.0, h=1.0,
+                         tear_stress=1.0, eta_p=0.3),
+    'smore_interior': dict(density=50.0, kappa=109.0e3, mu=0.08e3,
+                           yield_stress=10.0, eta=16.0, h=0.43,
+                           tear_stress=15.0, eta_p=0.25),
+    'pie': dict(density=275.0, kappa=109.0e3, mu=1.6e3,
+                yield_stress=120.0, eta=5.0, h=0.27,
+                tear_stress=10.0, eta_p=0.3),
 }
-material = materials['shaving_cream']
+
+# A scene consists of
+#   material: a key of materials
+#   bodies: pieces of foam, each a dict with
+#     shape: 'box' (with corner, its lowest corner, and size, a 3-tuple),
+#            'sphere' (with center and radius) or
+#            'disc' (with center, radius and thickness, facing the x axis)
+#     and optionally velocity
+#   obstacles: optional solids, thicker than about 2 dx, each a dict with
+#     shape: 'sphere' (with radius) or 'box' (with half_size, a 3-tuple)
+#     center, and optionally velocity
+#     sticky: True (default) to adhere, False to slide with a friction
+#             coefficient
+#   view: optional settings for render_gif.py, see there
+scenes = {
+    'drop': dict(
+        material='shaving_cream',
+        bodies=[dict(shape='box', corner=(0.5, 0.6, 0.5), size=(0.119,) * 3)],
+        view=dict(start=120, end=280)),
+    'sphere': dict(
+        material='shaving_cream',
+        bodies=[dict(shape='box', corner=(0.5, 0.3, 0.5), size=(0.119,) * 3)],
+        obstacles=[dict(shape='sphere', center=(0.56, 0.12, 0.56),
+                        radius=0.05)],
+        view=dict(start=40, end=160)),
+    'pins': dict(
+        material='smore_interior',
+        bodies=[dict(shape='box', corner=(0.43, 0.34, 0.43),
+                     size=(0.14, 0.14, 0.14))],
+        obstacles=[dict(shape='box', center=(px, py, 0.5),
+                        half_size=(0.016, 0.016, 0.13), sticky=False,
+                        friction=0.1)
+                   for px, py in ((0.5, 0.27), (0.44, 0.18), (0.56, 0.18),
+                                  (0.38, 0.09), (0.5, 0.09), (0.62, 0.09))],
+        view=dict(center=(0.5, 0.5), width=0.7, azimuth=20, start=20,
+                  end=320, step=3)),
+    'pie': dict(
+        material='pie',
+        bodies=[dict(shape='disc', center=(0.64, 0.24, 0.5), radius=0.08,
+                     thickness=0.07, velocity=(-8.0, 0.3, 0.0))],
+        obstacles=[dict(shape='box', center=(0.36, 0.2, 0.5),
+                        half_size=(0.02, 0.17, 0.17)),
+                   dict(shape='sphere', center=(0.42, 0.24, 0.5),
+                        radius=0.055)],
+        view=dict(center=(0.48, 0.5), width=0.64, azimuth=35, start=0,
+                  end=100, step=1)),
+    'collide': dict(
+        material='shaving_cream',
+        bodies=[dict(shape='sphere', center=(0.32, 0.22, 0.49), radius=0.06,
+                     velocity=(2.5, 0.8, 0.0)),
+                dict(shape='sphere', center=(0.68, 0.22, 0.52), radius=0.06,
+                     velocity=(-2.5, 0.8, 0.0))],
+        view=dict(center=(0.5, 0.5), width=0.66, azimuth=15, start=0,
+                  end=220)),
+    'plow': dict(
+        material='shaving_cream',
+        bodies=[dict(shape='box', corner=(0.4, 0.026, 0.4),
+                     size=(0.2, 0.08, 0.2))],
+        obstacles=[dict(shape='box', center=(0.34, 0.1, 0.5),
+                        half_size=(0.02, 0.07, 0.05), velocity=(0.6, 0, 0),
+                        sticky=False, friction=0.1)],
+        view=dict(center=(0.52, 0.5), width=0.6, azimuth=30, elevation=35,
+                  start=0, end=280)),
+    'oobleck': dict(
+        material='oobleck',
+        bodies=[dict(shape='sphere', center=(0.5, 0.32, 0.5), radius=0.07)],
+        view=dict(center=(0.5, 0.5), start=60, end=300)),
+}
+# The environment variable is how render_gif.py --scene selects one
+scene = scenes[os.environ.get('FOAM_SCENE', 'drop')]
+
+
+def sample_body(body):
+    """ Particle positions on a regular grid filling a piece of foam """
+    if body['shape'] == 'box':
+        low, size = np.array(body['corner']), np.array(body['size'])
+        inside = None
+    else:
+        center, radius = np.array(body['center']), body['radius']
+        half = np.full(dim, radius)
+        if body['shape'] == 'disc':
+            half[0] = body['thickness'] / 2
+        low, size = center - half + particle_spacing / 2, 2 * half
+
+        def inside(points):
+            d = points - center
+            if body['shape'] == 'disc':
+                d = d[:, 1:]
+            return np.linalg.norm(d, axis=1) <= radius
+    counts = np.round(size / particle_spacing).astype(int)
+    grid = np.stack(np.meshgrid(*map(np.arange, counts), indexing='ij'), -1)
+    points = low + particle_spacing * grid.reshape(-1, dim)
+    return points if inside is None else points[inside(points)]
+
+
+body_points = [sample_body(body) for body in scene['bodies']]
+initial_x = np.concatenate(body_points).astype(np.float32)
+initial_v = np.concatenate(
+    [np.tile(body.get('velocity', (0, 0, 0)), (len(points), 1))
+     for body, points in zip(scene['bodies'], body_points)]).astype(np.float32)
+n_particles = len(initial_x)  # at the start
+max_particles = 2 * n_particles  # resampling adds particles up to this limit
+
+material = materials[scene['material']]
 density = material['density']
 kappa = material['kappa']
 mu = material['mu']
@@ -49,16 +159,8 @@ enable_resampling = True  # fill numerical voids, merge crowded particles
 resample_interval = 50  # substeps
 """foam var"""
 
-# Solid obstacles, thicker than about 2 dx. Each one is a dict with
-#   shape: 'sphere' (with radius) or 'box' (with half_size, a 3-tuple)
-#   center, and optionally velocity
-#   sticky: True (default) to adhere, False to slide with a friction coefficient
-# e.g. dict(shape='sphere', center=(0.56, 0.2, 0.56), radius=0.05)
-#      dict(shape='box', center=(0.56, 0.1, 0.56), half_size=(0.2, 0.03, 0.03),
-#           velocity=(0.1, 0, 0), sticky=False, friction=0.3)
-obstacles = []
 obstacles = [dict(dict(velocity=(0, 0, 0), sticky=True, friction=0.0), **o)
-             for o in obstacles]
+             for o in scene.get('obstacles', [])]
 
 """resampling var, section 6 of the paper"""
 r_p = dx / 2  # radius of a particle, and the cell size of the distance grid
@@ -202,6 +304,11 @@ def diag_matrix(v):
     ])
 
 
+# Rotated pair (p, q), and where the upper triangle holds the entries that
+# couple p and q to the remaining axis
+EIG_PAIRS = ((0, 1, 0, 2, 1, 2), (0, 2, 0, 1, 1, 2), (1, 2, 0, 1, 0, 2))
+
+
 @ti.func
 def eig3x3(A):
     """
@@ -212,7 +319,7 @@ def eig3x3(A):
     D = A
     V = ti.Matrix.identity(ti.f32, 3)
     for _ in range(6):
-        for p, q in ti.static(((0, 1), (0, 2), (1, 2))):
+        for p, q, a, b, k, l in ti.static(EIG_PAIRS):
             if D[p, q] != 0:
                 theta = 0.5 * (D[q, q] - D[p, p]) / D[p, q]
                 t = 1 / (ti.abs(theta) + ti.sqrt(theta**2 + 1))
@@ -220,15 +327,18 @@ def eig3x3(A):
                     t = -t
                 c = 1 / ti.sqrt(t**2 + 1)
                 s = t * c
-                R = ti.Matrix.identity(ti.f32, 3)
-                R[p, p] = c
-                R[q, q] = c
-                R[p, q] = s
-                R[q, p] = -s
-                D = R.transpose() @ D @ R
+                # Only the entries that change: full matrix products would
+                # take minutes to compile
+                D[p, p] -= t * D[p, q]
+                D[q, q] += t * D[p, q]
                 D[p, q] = 0
-                D[q, p] = 0
-                V = V @ R
+                rp, rq = D[a, b], D[k, l]
+                D[a, b] = c * rp - s * rq
+                D[k, l] = s * rp + c * rq
+                for i in ti.static(range(3)):
+                    vp, vq = V[i, p], V[i, q]
+                    V[i, p] = c * vp - s * vq
+                    V[i, q] = s * vp + c * vq
     return ti.Vector([D[0, 0], D[1, 1], D[2, 2]]), V
 
 
@@ -919,18 +1029,22 @@ def particle_log(path, np_x, v, F, color):
                         " "+str(F[p][i, 2])+"\n")
 
 
-@ti.kernel
 def initialize():
+    initialize_particles(initial_x, initial_v)
+
+
+@ti.kernel
+def initialize_particles(start_x: ti.types.ndarray(),
+                         start_v: ti.types.ndarray()):
     n_alive[None] = n_particles
     step_count[None] = 0
     for o in ti.static(range(len(obstacles))):
         obstacle_center[o] = ti.Vector(
             [float(c) for c in obstacles[o]['center']])
-    base = ti.Vector(cube_corner)
-    for i, j, k in ti.ndrange(n_side, n_side, n_side):
-        index = i * n_side * n_side + j * n_side + k
-        x[index] = base + particle_spacing * ti.Vector([i, j, k])
-        v[index] = ti.Vector.zero(ti.f32, dim)
+    for index in range(n_particles):
+        for d in ti.static(range(dim)):
+            x[index][d] = start_x[index, d]
+            v[index][d] = start_v[index, d]
         F[index] = ti.Matrix.identity(ti.f32, dim)
         b_e[index] = ti.Matrix.identity(ti.f32, dim)
         p_m[index] = density * particle_spacing**3
